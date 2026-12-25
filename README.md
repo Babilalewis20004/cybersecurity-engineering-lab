@@ -1,88 +1,143 @@
-# Cybersecurity Lab — Visual Evidence
+# Cybersecurity Lab: Secure Infrastructure to Incident Response
 
-**23–24 December 2026 | Controlled, authorised lab | Windows host, Ubuntu VMs, VirtualBox**
+A four-day home lab, completed on 24 December 2026. I built and hardened two Ubuntu virtual machines, deployed a Django application behind a restricted HTTPS proxy, tested the firewall at packet level, then used the resulting logs to detect, investigate and resolve an incident in my own SIEM.
 
-This evidence documents an end-to-end security workflow: isolated infrastructure, service hardening, network-control validation, packet analysis, log ingestion, rule-based detection and incident investigation. All tests were conducted against the private lab network (`192.168.56.0/24`), not external systems.
+All testing was authorised and limited to machines I own on an isolated network.
 
-## Key findings
+## Results
 
-- The client (`192.168.56.20`) scanned the lab server (`192.168.56.10`) on six TCP ports. All six were filtered at baseline and again following policy restoration.
-- During a temporary, authorised rule change, only HTTPS (443/TCP) was reachable. Nginx initially rejected the request with HTTP 403; subsequent logs recorded HTTP 200 after the temporary application access policy change.
-- Wireshark captures distinguish unanswered SYN attempts from successful TCP responses and show the difference between readable synthetic HTTP traffic and encrypted TLS 1.3 application data.
-- SIEM-HUB imported ten UFW block records and two Nginx access records (12 events total). A historical threshold rule (five events per source IP within 60 seconds) generated one medium-severity alert from ten matching events. The linked incident was investigated, classified as authorised lab activity and resolved.
+| Area | Outcome |
+|---|---|
+| Infrastructure | Two hardened Ubuntu Server VMs on a private host-only network |
+| Exposure | Only SSH and HTTPS reachable from the management host; application server, database and cache not reachable remotely |
+| Firewall | Six ports tested before, during and after a temporary HTTPS rule; original policy restored |
+| Dependencies | SIEM-HUB: 23 reported vulnerabilities reduced to 0. Football Hub: 58 advisories reduced to 1 with no fix available at the time |
+| Detection and response | 12 real log events ingested, 1 alert raised, 1 incident investigated and resolved |
 
-## Selected highlights
+The lab reuses two applications I had already built: [Football Hub](https://github.com/Babilalewis20004/football-hub-django) as the target application and [SIEM-HUB](https://github.com/Babilalewis20004/SIEM-HUB) as the monitoring layer. This repository covers their deployment and testing in the lab, not their original development.
 
-### 1. Network access policy: baseline and authorised HTTPS
+## Architecture
 
-All six selected TCP ports were filtered in the baseline test.
+```text
+        Windows management workstation
+        192.168.56.1 | SIEM-HUB on 127.0.0.1
+                       |
+             VirtualBox host-only network
+                 192.168.56.0/24
+                  /                  \
+        labsrv (.10)              labclient (.20)
+        UFW + Nginx :443          Nmap / tcpdump / dig
+        SSH :22                   SSH from host only
+             |
+        Daphne 127.0.0.1:8000
+             |                 \
+        PostgreSQL :5432        Redis :6379
+        (loopback)              (loopback)
+```
 
-![Baseline Nmap output: all six TCP ports filtered](screenshots/04-day3-nmap-baseline.png)
+| Component | Configuration |
+|---|---|
+| Host | Windows 10, Intel Core i5-3320M, 16 GB RAM |
+| Hypervisor | VirtualBox 7.2.24, host-only network, DHCP disabled |
+| VMs | Ubuntu Server 24.04.5 LTS, static addresses |
 
-Temporary authorisation exposed only TCP 443 to the lab client; HTTP 403 demonstrates that transport-layer reachability and application-layer access control are distinct.
+The hardware was limited, so I ran native services instead of a full container stack. NAT was connected only for trusted downloads and disconnected during the isolated tests.
 
-![Authorised Nmap output: HTTPS open and five ports filtered, followed by HTTP 403](screenshots/05-day3-nmap-authorized-https.png)
+## Day 1: Server hardening
 
-### 2. Packet-level validation
+- Verified the Ubuntu ISO checksum and signing key before installation.
+- Set up key-based SSH from the management host only, with root login, password authentication and forwarding disabled.
+- Configured UFW to deny incoming traffic by default.
+- Took a snapshot of the hardened baseline for rollback.
 
-Repeated SYN requests and retransmissions in the blocked capture are consistent with the firewall dropping traffic. The filter displays initial SYN packets, so the screenshot alone does not establish absence of replies.
+## Day 2: Application deployment
 
-![Wireshark blocked TCP SYN attempts and retransmissions](screenshots/06-day3-wireshark-blocked-tcp.png)
+- Ran Football Hub under a dedicated service account, with the code owned by root and secrets in a restricted environment file.
+- Bound Daphne, PostgreSQL and Redis to loopback, and used a non-superuser database role.
+- Placed Nginx in front with a source allowlist and a TLS certificate from a private lab CA.
+- Upgraded vulnerable dependencies, including Django 5.2.17 to 5.2.20.
 
-Server-to-client SYN-ACK responses on port 443 confirm the permitted TCP response.
+Reachability from the management host:
 
-![Wireshark allowed TCP SYN-ACK packets](screenshots/07-day3-wireshark-allowed-tcp.png)
+| Port | Service | Result |
+|---|---|---|
+| 22 | SSH | Reachable |
+| 443 | HTTPS | Reachable |
+| 80 | HTTP | Not reachable |
+| 8000 | Daphne | Not reachable |
+| 5432 | PostgreSQL | Not reachable |
+| 6379 | Redis | Not reachable |
 
-### 3. SIEM ingestion and detection
+## Day 3: Firewall and packet analysis
 
-The normalised records include firewall blocks and both failed and successful Nginx requests.
+I scanned the server from the second VM with an Nmap TCP connect scan limited to six ports. I then allowed HTTPS temporarily, scanned again, restored the original policy and ran a final scan.
 
-![SIEM log explorer showing firewall and Nginx events](screenshots/15-day4-siem-normalized-events.png)
+| Port | Baseline | HTTPS temporarily allowed | Restored |
+|---|---|---|---|
+| 22 | Filtered | Filtered | Filtered |
+| 80 | Filtered | Filtered | Filtered |
+| 443 | Filtered | **Open** | Filtered |
+| 5432 | Filtered | Filtered | Filtered |
+| 6379 | Filtered | Filtered | Filtered |
+| 8000 | Filtered | Filtered | Filtered |
 
-The historical threshold evaluation generated one medium-severity rule alert for ten matching firewall events from a single source.
+What the logs and captures showed:
 
-![SIEM threshold alert](screenshots/16-day4-siem-threshold-alert.png)
+- **Blocked traffic:** Wireshark showed SYN packets and retries with no response, and the UFW journal recorded the matching blocks.
+- **Allowed traffic:** the full SYN, SYN-ACK, ACK handshake completed once HTTPS was allowed.
+- **Defence in depth:** opening the firewall was not enough. Nginx still returned HTTP 403 until I authorised the client there too, and then returned HTTP 200.
+- **Encryption:** the connection used TLS 1.3. The handshake was visible but the application data was not, unlike a plaintext HTTP demo I captured for comparison.
 
-### 4. Investigation and closure
+## Day 4: Detection and incident response
 
-The incident was resolved after confirming the activity was an authorised lab test. The assigned account has been redacted for public sharing.
+I deployed SIEM-HUB on loopback only and imported the real Day 3 logs: 10 firewall blocks and 2 Nginx access records.
 
-![Resolved incident](screenshots/17-day4-siem-incident-resolved.png)
+**Supply chain**
 
-## Complete screenshot index
+- Reduced reported vulnerabilities from 15 to 0 in the backend and from 8 to 0 in the frontend.
+- Installed Python packages offline from a local set of 50 wheels. Two had no compatible prebuilt wheel, so I checked the source archives against their published SHA-256 values and built them in a separate environment.
 
-| File | Evidence and interpretation |
-| --- | --- |
-| [01 — Hardened baseline snapshot](screenshots/01-day1-hardened-snapshot.png) | VirtualBox snapshot creation and listing for the Day 1 baseline. Snapshot description records Ubuntu, isolated networking, UFW and hardened SSH; this is a checkpoint record, not proof of every individual configuration setting. Local snapshot identifiers redacted. |
-| [02 — Backend service listeners](screenshots/02-day2-backend-loopback-listeners.png) | PostgreSQL listens on IPv4 loopback (5432), Redis on loopback (6379) and Redis responds to PING. SSH also listens on wildcard addresses; the firewall controls remote access. Captured during service setup, not after final web deployment. |
-| [03 — Isolated client network](screenshots/03-day3-isolated-client-network.png) | Client static addressing on `192.168.56.20/24`, only a connected IPv4 route and no route to an external test address at the time of capture. |
-| [04 — Nmap baseline](screenshots/04-day3-nmap-baseline.png) | Ports 22, 80, 443, 5432, 6379 and 8000 filtered from the client; no responses. |
-| [05 — Nmap authorised HTTPS](screenshots/05-day3-nmap-authorized-https.png) | Only HTTPS becomes open; Nginx initially returns HTTP 403. |
-| [06 — Wireshark blocked TCP](screenshots/06-day3-wireshark-blocked-tcp.png) | Client SYN requests and retransmissions across the six selected ports. Compare with the Nmap baseline and server UFW events. |
-| [07 — Wireshark allowed TCP](screenshots/07-day3-wireshark-allowed-tcp.png) | SYN-ACK packets from server port 443. A complete handshake is supported by the accompanying capture analysis, but this display filter shows only SYN-ACKs. |
-| [08 — Local DNS](screenshots/08-day3-wireshark-dns.png) | Loopback DNS A, AAAA and PTR requests/responses involving the local stub resolver. Not evidence of external DNS reachability. |
-| [09 — HTTP plaintext](screenshots/09-day3-wireshark-http-plaintext.png) | Follow TCP Stream displays a synthetic loopback HTTP request, response and readable body. No real user data used. |
-| [10 — TLS handshake](screenshots/10-day3-wireshark-tls-handshake.png) | TLS 1.3 Client Hello and Server Hello traffic between lab client and server. |
-| [11 — TLS encrypted stream](screenshots/11-day3-wireshark-tls-encrypted-stream.png) | Follow TCP Stream displays encrypted records rather than readable HTTP content; some handshake metadata remains visible. |
-| [12 — TLS verification](screenshots/12-day3-tls-verification.png) | OpenSSL establishes TLS 1.3 and reports certificate verification OK, with the server certificate CN visible. This does not independently establish all hostname/IP matching or revocation properties. |
-| [13 — Restored control and snapshots](screenshots/13-day3-firewall-restored.png) | Final scan shows all six selected ports filtered again; VirtualBox displays the validated server and client snapshots. |
-| [14 — Firewall ingestion](screenshots/14-day4-siem-firewall-ingestion.png) | 10 of 10 UFW lines ingested, zero reported parse failures. |
-| [15 — Normalised events](screenshots/15-day4-siem-normalized-events.png) | Events classified by type, category, source, IP, severity and outcome; Nginx failure/success alongside firewall blocks. |
-| [16 — Threshold alert](screenshots/16-day4-siem-threshold-alert.png) | One open medium alert: ten matching events from the lab client within the configured 60-second window (threshold five). |
-| [17 — Incident resolved](screenshots/17-day4-siem-incident-resolved.png) | Linked incident status resolved; assigned account redacted. |
-| [18 — Final dashboard](screenshots/18-day4-siem-final-dashboard.png) | Zero active incidents and open alerts. Detection is disabled intentionally for this historical evaluation; this does not demonstrate production live monitoring. |
-| [19 — Investigation notes](screenshots/19-day4-siem-investigation-notes.png) | Analyst's recorded finding, disposition and response: true-positive rule detection of authorised lab activity; no unauthorised access observed within the exercise scope. Note author identifier redacted. |
+**Detection rule:** at least 5 blocked connections from one source IP within 60 seconds.
 
-## Scope and evidence handling
+**Timeline (UTC, 24 December 2026)**
 
-- Images are PNG exports of genuine lab screenshots. Some were cropped to focus on relevant evidence and to exclude personal/account information; opaque redactions cover local identifiers and the assigned account. No security results were simulated or visually reconstructed.
-- Private lab IPs and virtual-network protocol details are retained for technical context.
-- The rule was evaluated against a historical time window; automatic scheduling and machine-learning scoring were disabled. The evidence does not claim ML detection, live SOC monitoring, successful intrusion, or production readiness.
-- The report and original evidence logs/PCAPs provide additional context. These screenshots are a portfolio selection, not a substitute for original forensic evidence.
-- `SHA256SUMS.txt` records the hashes of the **sanitised PNG exports**, not the original packet captures or their original hashes.
+| Time | Event |
+|---|---|
+| 14:23 | 10 connections from the client blocked across six ports |
+| 14:34 | HTTPS allowed temporarily and confirmed open with Nmap |
+| 14:37 | Nginx refuses the client with HTTP 403 |
+| 14:51 | Client authorised in Nginx, HTTP 200 returned |
+| Later | Original policy restored and confirmed by a final scan |
+| 23:31 | Detection rule created in SIEM-HUB |
+| 23:33 | Alert raised and incident created |
+| 23:39 | Investigation notes recorded; incident then resolved |
 
-## GitHub upload
+**Outcome:** a true positive for authorised lab activity, medium severity. The firewall logs, Nmap results and packet captures all agreed, and no containment was needed.
 
-Extract the archive into a local repository directory such as `docs/evidence/`, preserving the `screenshots/` folder beside this README. Commit the individual PNG files, this README and the checksum manifest rather than committing only the ZIP. From the main project README, link to `docs/evidence/README.md` and optionally embed selected highlights using relative paths. Keep original PCAPs, databases, credentials and logs with sensitive content private unless separately reviewed and sanitised.
+The logs were several hours old by the time I imported them, and the engine only looks back from the current time. I ran the rule against a controlled test clock and left the original event timestamps unchanged.
 
-Related project: [SIEM-HUB](https://github.com/Babilalewis20004/SIEM-HUB).
+## Limitations
+
+- This is an isolated lab, not a production deployment, and there was no real attacker.
+- The rule counts blocked connections. It does not count distinct ports, so it is not a dedicated port-scan detector.
+- Zero reported vulnerabilities reflects the tools and versions used on the day, not a guarantee.
+- Football Hub still uses CKEditor 4, which is unsupported, and had one open Pillow advisory.
+- The private CA has no certificate revocation, and SIEM-HUB ran on development servers over loopback HTTP.
+- VM snapshots are for rollback and do not replace backups.
+- Machine learning detection, multi-alert correlation and automated response were not tested.
+
+## Next steps
+
+1. Replace CKEditor 4 and reassess the open Pillow advisory.
+2. Add a distinct-port rule so SIEM-HUB can detect port scans directly.
+3. Support historical log evaluation in SIEM-HUB without a test clock.
+4. Set up independent backups and test a restore.
+5. Extend testing of access control and session handling.
+
+## Evidence
+
+The findings are based on Nmap output, UFW and Nginx logs, packet captures, dependency audits and SIEM-HUB screenshots. Raw captures and logs are kept out of this repository because they contain environment details.
+
+## Tools
+
+Ubuntu Server, VirtualBox, UFW, OpenSSH, Nginx, Django, Daphne, PostgreSQL, Redis, Nmap, Wireshark, tcpdump, dig, pip-audit, npm audit, SIEM-HUB
